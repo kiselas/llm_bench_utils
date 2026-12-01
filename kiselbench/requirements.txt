@@ -1,0 +1,6 @@
+# Среда KiselBench #001. Только Linux (или WSL), Python 3.11: под Windows у PyBullet нет готовых колёс.
+PyFlyt==0.29.0
+pybullet==3.2.7
+gymnasium==1.4.0
+numpy==1.26.4
+scipy==1.17.1
