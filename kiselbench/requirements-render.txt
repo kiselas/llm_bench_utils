@@ -1,0 +1,4 @@
+# Рендер роликов по телеметрии (kiselbench/renderer). Ставится поверх requirements.txt.
+# Ещё нужен ffmpeg в системе и OpenGL 3.3: в WSL — через WSLg, на Linux без GPU — llvmpipe.
+moderngl==5.12.0
+pillow==11.1.0
