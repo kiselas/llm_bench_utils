@@ -19,7 +19,8 @@ FONT_FILES = {
     "light": ["Ubuntu-L.ttf", "DejaVuSans.ttf"],
 }
 
-ACCENT = (110, 220, 255)
+ACCENT = (240, 196, 120)          # золото надписи на ракете
+PANEL = (24, 7, 13)               # тёмно-бордовый под цвет корпуса
 WHITE = (240, 244, 248)
 DIM = (170, 180, 195)
 OK = (120, 235, 150)
@@ -49,7 +50,7 @@ class Hud:
         self.title, self.subtitle = title, subtitle
 
     def _panel(self, d: ImageDraw.ImageDraw, box, alpha=110):
-        d.rounded_rectangle(box, radius=int(10 * self.s), fill=(8, 12, 22, alpha))
+        d.rounded_rectangle(box, radius=int(10 * self.s), fill=PANEL + (alpha,))
 
     def draw(self, img: np.ndarray, f: Frame, st: State, track: Track, intro_k: float,
              card_k: float) -> np.ndarray:

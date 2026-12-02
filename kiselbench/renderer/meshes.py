@@ -78,22 +78,83 @@ def strut(p0, p1, w: float) -> np.ndarray:
 
 
 def rocket_body() -> np.ndarray:
-    """Корпус, юбка двигателя и опоры — неподвижные части (в осях ракеты, центр корпуса)."""
-    parts = [
+    """Корпус и юбка двигателя (в осях ракеты, центр корпуса). Опоры — отдельно, они выпускаются."""
+    return np.vstack([
         cylinder(0.185, 0.185, -2.25, 2.385),                 # корпус 4,77 м
         cylinder(0.25, 0.20, -2.25, -1.85),                   # юбка двигательного отсека
-    ]
-    for k in range(4):
-        a = np.pi / 4 + k * np.pi / 2
-        c, s = np.cos(a), np.sin(a)
-        hip = [0.17 * c, 0.17 * s, -1.35]
-        knee = [0.17 * c, 0.17 * s, -2.05]
-        foot = [0.62 * c, 0.62 * s, -2.40]
-        parts.append(strut(hip, foot, 0.055))
-        parts.append(strut(knee, foot, 0.04))
-        parts.append(transform(cylinder(0.08, 0.08, -0.025, 0.025, seg=12),
-                               _translate(foot)))
+        # продольный кабель-канал и кольца-стыки: мелкие детали, которые видны на крупном плане
+        # канал — между двумя надписями (они на азимутах около -52° и 128°)
+        box((0.055, 0.055, 3.9), (0.195 * np.cos(np.radians(38)), 0.195 * np.sin(np.radians(38)), 0.1)),
+        cylinder(0.192, 0.192, 1.76, 1.80, caps=False),
+        cylinder(0.192, 0.192, -0.62, -0.58, caps=False),
+    ])
+
+
+# куски корпуса для обломков: (z0, z1) в осях ракеты — шейдер корпуса красит их как целую ракету
+HULL_SEGMENTS = [(-2.25, -0.95), (-0.95, 0.55), (0.55, 2.385)]
+
+
+def hull_segment(z0: float, z1: float) -> np.ndarray:
+    parts = [cylinder(0.185, 0.185, z0, z1)]
+    if z0 <= -2.2:
+        parts.append(cylinder(0.25, 0.20, -2.25, -1.85))
     return np.vstack(parts)
+
+
+def unit_box() -> np.ndarray:
+    """Куб 1x1x1 с центром в нуле: стойки опор растягиваются матрицей модели."""
+    return box((1.0, 1.0, 1.0))
+
+
+def foot_pad() -> np.ndarray:
+    return cylinder(0.08, 0.08, -0.025, 0.025, seg=12)
+
+
+# опора в осях ракеты при азимуте 0: шарнир у юбки, бедро штока на корпусе, пятка в выпущенном виде
+LEG_HINGE = np.array([0.19, 0.0, -2.05])
+LEG_HIP = np.array([0.19, 0.0, -1.35])
+LEG_FOOT = np.array([0.62, 0.0, -2.40])
+LEG_FOLD = np.radians(127.0)     # сложенная опора прижата к корпусу пяткой вверх
+
+
+def leg_points(k: int, deploy: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Шарнир, бедро и пятка опоры k при доле выпуска deploy (0 — сложена, 1 — выпущена)."""
+    a = np.pi / 4 + k * np.pi / 2
+    th = LEG_FOLD * (1.0 - deploy)
+    rel = LEG_FOOT - LEG_HINGE
+    x, z = rel[0], rel[2]
+    foot = LEG_HINGE + np.array([x * np.cos(th) - z * np.sin(th), 0.0, x * np.sin(th) + z * np.cos(th)])
+    rz = rot_z(a)[:3, :3]
+    return rz @ LEG_HINGE, rz @ LEG_HIP, rz @ foot
+
+
+def strut_matrix(p0, p1, w: float) -> np.ndarray:
+    """Матрица, которая растягивает единичный куб в брусок от p0 до p1 толщиной w."""
+    p0, p1 = np.asarray(p0, float), np.asarray(p1, float)
+    d = p1 - p0
+    length = max(np.linalg.norm(d), 1e-4)
+    z = d / length
+    x = np.cross(z, [0, 0, 1.0])
+    if np.linalg.norm(x) < 1e-6:
+        x = np.array([1.0, 0, 0])
+    x /= np.linalg.norm(x)
+    y = np.cross(z, x)
+    m = np.eye(4)
+    m[:3, 0], m[:3, 1], m[:3, 2], m[:3, 3] = x * w, y * w, z * length, (p0 + p1) / 2
+    return m
+
+
+def terrain_grid(radius: float = 3000.0, rings: int = 220, sectors: int = 400) -> np.ndarray:
+    """Полярная сетка рельефа вокруг площадки: густо у центра, редко у края. Только xy, высоту
+    считает вершинный шейдер — та же функция, что и для освещения."""
+    r = radius * (np.linspace(0, 1, rings + 1) ** 2.4)
+    a = np.linspace(0, 2 * np.pi, sectors + 1)
+    R, A = np.meshgrid(r, a, indexing="ij")
+    xy = np.stack([R * np.cos(A), R * np.sin(A)], -1)          # (rings+1, sectors+1, 2)
+    p00, p10 = xy[:-1, :-1], xy[1:, :-1]
+    p11, p01 = xy[1:, 1:], xy[:-1, 1:]
+    quads = np.stack([p00, p10, p11, p00, p11, p01], 2)        # (rings, sectors, 6, 2)
+    return quads.reshape(-1, 2).astype("f4")
 
 
 def _translate(p) -> np.ndarray:

@@ -15,6 +15,7 @@ from .replay import State
 
 SUN_DIR = np.array([-0.62, -0.74, 0.26])
 SUN_DIR = SUN_DIR / np.linalg.norm(SUN_DIR)
+ROCKET_TEXT = "Кисель в АйТи"
 
 
 def mat(m: np.ndarray) -> bytes:
@@ -75,7 +76,10 @@ class Renderer:
         quad = ctx.buffer(np.array([-1, -1, 1, -1, -1, 1, 1, 1], dtype="f4").tobytes())
         self.quad = {p: ctx.vertex_array(p, [(quad, "2f", "in_pos")], mode=moderngl.TRIANGLE_STRIP)
                      for p in (self.p_sky, self.p_bright, self.p_down, self.p_up, self.p_final)}
-        S = 4000.0
+        # земля: полярная сетка рельефа вокруг площадки + дальняя плоскость до горизонта
+        terrain = ctx.buffer(meshes.terrain_grid().tobytes())
+        self.terrain_vao = ctx.vertex_array(self.p_ground, [(terrain, "2f", "in_pos")])
+        S = 30000.0              # до самого горизонта: дальше — горы в шейдере неба
         ground = ctx.buffer(np.array([-S, -S, S, -S, -S, S, S, S], dtype="f4").tobytes())
         self.ground_vao = ctx.vertex_array(self.p_ground, [(ground, "2f", "in_pos")],
                                            mode=moderngl.TRIANGLE_STRIP)
@@ -89,6 +93,9 @@ class Renderer:
         self.fin = mesh_vaos(meshes.grid_fin())
         self.bell = mesh_vaos(meshes.engine_bell())
         self.pad = mesh_vaos(meshes.pad())
+        self.cube = mesh_vaos(meshes.unit_box())
+        self.foot = mesh_vaos(meshes.foot_pad())
+        self.segments = [mesh_vaos(meshes.hull_segment(z0, z1)) for z0, z1 in meshes.HULL_SEGMENTS]
         plume = ctx.buffer(meshes.plume_cone().tobytes())
         self.plume_vao = ctx.vertex_array(self.p_plume, [(plume, "3f 3f 1f", "in_pos", "in_normal", "in_u")])
 
@@ -101,11 +108,32 @@ class Renderer:
         self.ribbon_buf = ctx.buffer(reserve=7 * 4 * 2 * 4000, dynamic=True)
         self.ribbon_vao = ctx.vertex_array(self.p_ribbon, [(self.ribbon_buf, "3f 4f", "in_pos", "in_color")],
                                            mode=moderngl.TRIANGLE_STRIP)
+        self.streak_buf = ctx.buffer(reserve=7 * 4 * 6 * 600, dynamic=True)
+        self.streak_vao = ctx.vertex_array(self.p_ribbon, [(self.streak_buf, "3f 4f", "in_pos", "in_color")])
+        # надпись на корпусе: текстура с альфой, шрифт с кириллицей
+        self.text_tex, self.text_aspect = self._text_texture(ROCKET_TEXT)
         # огни вокруг площадки
-        a = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+        a = np.linspace(0, 2 * np.pi, 24, endpoint=False)
         self.pad_lights = np.stack([np.cos(a) * 13.5, np.sin(a) * 13.5, np.full_like(a, 0.12)], 1)
 
     # --- служебное -----------------------------------------------------------------------------
+    def _text_texture(self, text: str):
+        from PIL import Image, ImageDraw
+
+        from .hud import font
+        f = font("bold", 220)
+        left, top, right, bottom = f.getbbox(text)
+        pad = 24
+        w, h = right - left + 2 * pad, bottom - top + 2 * pad
+        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        ImageDraw.Draw(img).text((pad - left, pad - top), text, font=f, fill=(255, 255, 255, 255))
+        tex = self.ctx.texture((w, h), 4, img.tobytes())
+        tex.build_mipmaps()
+        tex.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+        tex.anisotropy = 8.0
+        tex.repeat_x = tex.repeat_y = False
+        return tex, w / h
+
     def _set(self, prog, **kw):
         for k, v in kw.items():
             if k in prog:
@@ -124,28 +152,28 @@ class Renderer:
     # --- кадр ----------------------------------------------------------------------------------
     def render(self, st: State, fx: Effects, trail: np.ndarray, eye, target, fov: float,
                time: float, trail_color=(0.35, 0.85, 1.0), fade: float = 1.0,
-               draw_rocket: bool = True) -> np.ndarray:
+               draw_rocket: bool = True, ribbons=(), speed_blur: float = 0.0) -> np.ndarray:
         ctx = self.ctx
         view = look_at(np.asarray(eye, float), np.asarray(target, float))
-        proj = perspective(fov, self.w / self.h, 0.25, 9000.0)
+        proj = perspective(fov, self.w / self.h, 0.25, 60000.0)
         vp = proj @ view
 
         rocket_m = model_matrix(st.rot, st.pos)
-        parts = self._rocket_parts(st, rocket_m)
+        parts = self._rocket_parts(st, rocket_m) if draw_rocket else []
+        parts += self._chunk_parts(fx)
 
-        # 1. тень от солнца: ортокамера вокруг ракеты
-        center = st.pos
+        # 1. тень от солнца: ортокамера вокруг ракеты (после взрыва — шире, на обломки)
+        center = fx.boom_at if fx.exploded else st.pos
         light_view = look_at(center + SUN_DIR * 300.0, center)
-        light_vp = ortho(7.0, 1.0, 900.0) @ light_view
+        light_vp = ortho(30.0 if fx.exploded else 7.0, 1.0, 900.0) @ light_view
         self.shadow_fbo.use()
         self.shadow_fbo.clear(depth=1.0)
         ctx.enable(moderngl.DEPTH_TEST)
         ctx.disable(moderngl.BLEND)
         self.p_shadow["u_light_vp"].write(mat(light_vp))
-        if draw_rocket:
-            for vaos, m, *_ in parts:
-                self.p_shadow["u_model"].write(mat(m))
-                vaos[1].render()
+        for vaos, m, *_ in parts:
+            self.p_shadow["u_model"].write(mat(m))
+            vaos[1].render()
 
         # 2. сцена в HDR
         fbo = self.msaa_fbo
@@ -162,46 +190,83 @@ class Renderer:
         ctx.disable(moderngl.DEPTH_TEST)
         self._common(self.p_sky, eye)
         self.p_sky["u_inv_vp"].write(mat(np.linalg.inv(vp)))
+        self.p_sky["u_px"].value = float(np.radians(fov) / self.h)
         self.quad[self.p_sky].render()
         ctx.enable(moderngl.DEPTH_TEST)
 
         self.shadow_tex.use(location=0)
+        self.text_tex.use(location=1)
         for prog in (self.p_ground, self.p_obj):
             self._common(prog, eye, light_kw)
             prog["u_shadow"].value = 0
             prog["u_light_vp"].write(mat(light_vp))
             prog["u_vp"].write(mat(vp))
+        self.p_obj["u_text"].value = 1
+        self.p_obj["u_text_aspect"].value = float(self.text_aspect)
+        self._set(self.p_ground, u_shock=tuple(fx.shock), u_scorch=tuple(fx.scorch))
+        self._set(self.p_ground, u_disp=1.0, u_zoff=0.0)
+        self.terrain_vao.render()
+        self._set(self.p_ground, u_disp=0.0, u_zoff=-14.0)     # за краем сетки, ниже долин
         self.ground_vao.render()
 
         self.p_obj["u_model"].write(mat(np.eye(4)))
         self.p_obj["u_kind"].value = 2
         self.pad[0].render()
-        if draw_rocket:
-            for vaos, m, kind, albedo, heat in parts:
-                self.p_obj["u_model"].write(mat(m))
-                self.p_obj["u_kind"].value = kind
-                self.p_obj["u_albedo"].value = albedo
-                self.p_obj["u_heat"].value = heat
-                vaos[0].render()
+        for vaos, m, kind, albedo, heat in parts:
+            self.p_obj["u_model"].write(mat(m))
+            self.p_obj["u_kind"].value = kind
+            self.p_obj["u_albedo"].value = albedo
+            self.p_obj["u_heat"].value = heat
+            vaos[0].render()
 
         # 3. прозрачное: след, факел, частицы, огни — без записи глубины
         ctx.enable(moderngl.BLEND)
         ctx.blend_func = moderngl.ONE, moderngl.ONE_MINUS_SRC_ALPHA
         fbo.depth_mask = False
         self._draw_trail(trail, eye, vp, trail_color)
+        for pts, color, alpha, width in ribbons:
+            self._draw_ribbon(pts, eye, vp, color, alpha, width)
+        self._draw_streaks(fx, st, eye, vp)
         if draw_rocket and st.power > 0:
             self._draw_plume(st, exit_w, jet, vp, eye, time)
         self._draw_sprites(fx, st, view, proj, eye, time)
         fbo.depth_mask = True
         ctx.disable(moderngl.BLEND)
 
-        # 4. пост-обработка
+        # 4. пост-обработка: размытие от скорости — к экранной точке ракеты
         ctx.copy_framebuffer(self.scene_fbo, self.msaa_fbo)
-        return self._post(time, fade)
+        c = vp @ np.array([*st.pos, 1.0])
+        blur_c = (c[:2] / c[3] * 0.5 + 0.5) if c[3] > 0 else np.array([0.5, 0.5])
+        return self._post(time, fade, blur_c, speed_blur)
+
+    def _chunk_parts(self, fx: Effects):
+        """Обломки после взрыва: те же меши, что у ракеты, со своей позой."""
+        out = []
+        for c in fx.chunks:
+            pose = model_matrix(c["rot"], c["pos"]) @ c["base"]
+            name = c["name"]
+            if name.startswith("seg"):
+                out.append((self.segments[int(name[3:])], pose, 0, (0.8, 0.8, 0.8), 0.0))
+            elif name == "fin":
+                out.append((self.fin, pose, 1, (0.18, 0.18, 0.19), 0.0))
+            elif name == "bell":
+                out.append((self.bell, pose, 3, (0.08, 0.08, 0.09), 0.5 * max(c["burn"], 0.0) / 7.0))
+            else:
+                out.append((self.cube, pose, 1, (0.10, 0.10, 0.11), 0.0))
+        return out
 
     def _rocket_parts(self, st: State, rocket_m: np.ndarray):
         white, dark = (0.85, 0.86, 0.87), (0.08, 0.08, 0.09)
         parts = [(self.body, rocket_m, 0, white, 0.0)]
+        # опоры: стойка от шарнира к пятке, шток от корпуса к пятке, тарелка пятки
+        for k in range(4):
+            hinge, hip, foot = meshes.leg_points(k, st.legs)
+            leg_col = (0.10, 0.10, 0.11)
+            parts.append((self.cube, rocket_m @ meshes.strut_matrix(hinge, foot, 0.065), 1, leg_col, 0.0))
+            parts.append((self.cube, rocket_m @ meshes.strut_matrix(hip, foot, 0.04), 1, (0.30, 0.30, 0.32), 0.0))
+            fm = np.eye(4)
+            fm[:3, 3] = foot
+            parts.append((self.foot, rocket_m @ fm, 1, leg_col, 0.0))
         for k, (offset, angle) in enumerate(meshes.FIN_MOUNTS):
             m = np.eye(4)
             m[:3, 3] = offset
@@ -262,6 +327,52 @@ class Renderer:
         self.p_ribbon["u_vp"].write(mat(vp))
         self.ribbon_vao.render(vertices=2 * n)
 
+    def _draw_ribbon(self, pts: np.ndarray, eye, vp, color, alpha: np.ndarray, width: float):
+        """Лента вдоль точек, повёрнутая к камере (срывные следы с рулей)."""
+        n = len(pts)
+        if n < 2:
+            return
+        tang = np.gradient(pts, axis=0)
+        tang /= np.maximum(np.linalg.norm(tang, axis=1, keepdims=True), 1e-6)
+        to_cam = np.asarray(eye) - pts
+        dist = np.linalg.norm(to_cam, axis=1, keepdims=True)
+        side = np.cross(tang, to_cam / np.maximum(dist, 1e-6))
+        side /= np.maximum(np.linalg.norm(side, axis=1, keepdims=True), 1e-6)
+        w = width + 0.0008 * dist
+        col = np.hstack([np.tile(np.asarray(color, float), (n, 1)), np.asarray(alpha, float).reshape(-1, 1)])
+        strip = np.empty((2 * n, 7), dtype="f4")
+        strip[0::2] = np.hstack([pts + side * w, col])
+        strip[1::2] = np.hstack([pts - side * w, col])
+        self.ribbon_buf.orphan(strip.nbytes)
+        self.ribbon_buf.write(strip.tobytes())
+        self.p_ribbon["u_vp"].write(mat(vp))
+        self.ribbon_vao.render(vertices=2 * n)
+
+    def _draw_streaks(self, fx: Effects, st: State, eye, vp):
+        """Пылинки воздуха, смазанные движением: отрезок вдоль скорости падения."""
+        if not len(fx.air):
+            return
+        speed = float(np.linalg.norm(st.vel))
+        k = float(np.clip((speed - 12.0) / 50.0, 0.0, 1.0))
+        if k <= 0:
+            return
+        p0 = fx.air
+        p1 = fx.air + st.vel * 0.045             # «выдержка» — длина мазка
+        d = p1 - p0
+        to_cam = np.asarray(eye) - p0
+        dist = np.linalg.norm(to_cam, axis=1, keepdims=True)
+        side = np.cross(d, to_cam)
+        side /= np.maximum(np.linalg.norm(side, axis=1, keepdims=True), 1e-6)
+        w = 0.012 + 0.0011 * dist
+        a = (0.16 * k * np.clip(1.0 - dist / 45.0, 0, 1) * np.clip((dist - 2.0) / 4.0, 0, 1)).reshape(-1, 1)
+        col = np.hstack([np.tile([1.0, 0.92, 0.85], (len(p0), 1)), a])
+        v = [np.hstack([p, col]) for p in (p0 + side * w, p0 - side * w, p1 + side * w * 0.3, p1 - side * w * 0.3)]
+        tris = np.stack([v[0], v[1], v[2], v[1], v[3], v[2]], 1).reshape(-1, 7).astype("f4")
+        self.streak_buf.orphan(tris.nbytes)
+        self.streak_buf.write(tris.tobytes())
+        self.p_ribbon["u_vp"].write(mat(vp))
+        self.streak_vao.render(vertices=len(tris))
+
     def _draw_sprites(self, fx: Effects, st: State, view, proj, eye, time):
         smoke = fx.smoke.sprites()
         glow = fx.glow.sprites()
@@ -269,20 +380,22 @@ class Renderer:
         # огни площадки мигают по кругу
         for k, p in enumerate(self.pad_lights):
             on = 0.35 + 0.65 * (np.sin(time * 4.0 - k * 0.8) > 0.6)
-            extra.append([*p, 0.35, 3.0 * on, 0.25 * on, 0.15 * on, 0.0, 0.0])
+            # размер растёт с расстоянием: кольцо огней видно как цель даже с высоты падения
+            size = max(0.16, 0.0045 * float(np.linalg.norm(p - np.asarray(eye))))
+            extra.append([*p, size, 3.2 * on, 1.1 * on, 0.25 * on, 0.0, 0.0])
         if st.power > 0:
             exit_w, jet = nozzle_world(st)
             extra.append([*(exit_w + jet * 0.25), 0.45 + 0.3 * st.power, 5.0, 3.4, 2.2, 0.0, 0.0])
         if fx.flash > 0.02:
-            extra.append([*(fx.flash_pos + [0, 0, 1.0]), 6.0 * fx.flash, 9 * fx.flash, 3.5 * fx.flash,
-                          1.0 * fx.flash, 0.0, 0.0])
-        data = np.vstack([smoke, glow, np.asarray(extra, dtype="f4").reshape(-1, 9)])
+            extra.append([*(fx.flash_pos + [0, 0, 1.0]), 5.0 * fx.flash, 4.0 * fx.flash, 1.8 * fx.flash,
+                          0.5 * fx.flash, 0.0, 0.0])
+        data = np.vstack([fx.static_sprites(eye), smoke, glow, np.asarray(extra, dtype="f4").reshape(-1, 9)])
         if len(data) == 0:
             return
         # дым — от дальнего к ближнему, свечение порядка не требует
         depth = np.linalg.norm(data[:, :3] - np.asarray(eye), axis=1)
         data = data[np.argsort(-depth)]
-        data = data[:8000]
+        data = data[-8000:]
         self.sprite_buf.orphan(data.nbytes)
         self.sprite_buf.write(data.astype("f4").tobytes())
         self.p_sprite["u_view"].write(mat(view))
@@ -290,7 +403,7 @@ class Renderer:
         self._common(self.p_sprite, eye)
         self.sprite_vao.render(instances=len(data))
 
-    def _post(self, time: float, fade: float) -> np.ndarray:
+    def _post(self, time: float, fade: float, blur_c=(0.5, 0.5), blur: float = 0.0) -> np.ndarray:
         ctx = self.ctx
         ctx.disable(moderngl.DEPTH_TEST)
         # яркое -> уменьшение по уровням -> сложение обратно
@@ -323,7 +436,8 @@ class Renderer:
         self.p_final["u_bloom"].value = 1
         self.p_final["u_exposure"].value = 0.85
         self.p_final["u_bloom_k"].value = 0.22
-        self._set(self.p_final, u_fade=fade)
+        self._set(self.p_final, u_fade=fade, u_blur_c=tuple(float(x) for x in blur_c), u_blur=float(blur),
+                  u_streak=0.012)
         self.quad[self.p_final].render()
         raw = self.out_fbo.read(components=3)
         img = np.frombuffer(raw, dtype=np.uint8).reshape(self.h, self.w, 3)

@@ -37,6 +37,7 @@ class State:
     gimbal: np.ndarray       # 2, нормированные [-1, 1]
     finlets: np.ndarray      # 4, нормированные [-1, 1]
     on_pad: bool
+    legs: float = 1.0        # выпуск опор, 0..1 — только картинка, в физике опоры жёсткие
 
     @property
     def height(self) -> float:
@@ -84,6 +85,10 @@ class Track:
         burn = np.nonzero(self.ignition > 0.5)[0]
         self.burn_time = burn[0] / self.hz if len(burn) else self.duration
         # скорость и смещение в момент касания — для финальной карточки
+        # опоры выпускаются ниже 75 м за 1 с — к касанию они всегда выпущены
+        low = np.nonzero(self.pos[:, 2] - LEG_BOTTOM - PAD_TOP < 75.0)[0]
+        self.legs_time = low[0] / self.hz if len(low) else self.duration
+        self.legs_time = min(self.legs_time, max(self.touch_time - 1.2, 0.0))
         k = max(self.touch_index - 1, 0)
         self.touch_speed = float(np.linalg.norm(self.vel[k]))
         self.touch_offset = float(np.linalg.norm(self.pos[self.touch_index, :2]))
@@ -102,6 +107,7 @@ class Track:
             ignition=float(self.ignition[nearest]), throttle=float(self.throttle[nearest]),
             fuel=float(lerp(self.fuel)), gimbal=lerp(self.gimbal), finlets=lerp(self.finlets),
             on_pad=bool(self.pad[nearest] > 0.5),
+            legs=float(np.clip((t - self.legs_time) / 1.0, 0.0, 1.0)) ** 2 * (3 - 2 * float(np.clip((t - self.legs_time) / 1.0, 0.0, 1.0))),
         )
 
     def trail(self, t: float) -> np.ndarray:
@@ -121,13 +127,16 @@ class Frame:
     dt_fx: float          # шаг времени эффектов (в стоп-кадре частицы живут)
 
 
-def timeline(track: Track, fps: int = 30, intro: float = 2.5, outro: float = 3.5,
+def timeline(track: Track, fps: int = 30, intro: float = 4.0, outro: float | None = None,
              fast: float = 2.5, slow: float = 0.35) -> list[Frame]:
     """Монтаж: вступление (облёт), полёт с переменным темпом, финал.
 
     Темп: свободное падение высоко над землёй — ускоренно; торможение — 1:1; последние ~1,2 с до
-    касания и 0,8 с после — замедленно.
+    касания и 0,8 с после — замедленно. При крушении финал длиннее, а первые секунды взрыва
+    идут в замедлении.
     """
+    if outro is None:
+        outro = 5.0 if track.crashed else 3.5
     frames: list[Frame] = []
     dt = 1.0 / fps
     vt = 0.0
@@ -142,7 +151,7 @@ def timeline(track: Track, fps: int = 30, intro: float = 2.5, outro: float = 3.5
         if t < track.burn_time - 0.6 and st.height > 60:
             return fast
         if st.height < 12 and t < track.touch_time - 1.2:
-            return 1.6           # зависание и спуск над площадкой — чуть быстрее
+            return 2.2           # зависание и спуск над площадкой — быстрее, это не самое зрелищное
         return 1.0
 
     t, speed = 0.0, fast if target_speed(0.0) == fast else 1.0
@@ -152,7 +161,9 @@ def timeline(track: Track, fps: int = 30, intro: float = 2.5, outro: float = 3.5
         frames.append(Frame(len(frames), vt, t, speed, "flight", dt * speed, dt * speed))
         t += dt * speed
         vt += dt
-    for _ in range(int(outro * fps)):
-        frames.append(Frame(len(frames), vt, end, 0.0, "outro", 0.0, dt))
+    for i in range(int(outro * fps)):
+        k = i * dt
+        fx_speed = (0.25 + 0.75 * min(1.0, (k / 2.2) ** 2)) if track.crashed else 1.0
+        frames.append(Frame(len(frames), vt, end, 0.0, "outro", 0.0, dt * fx_speed))
         vt += dt
     return frames
