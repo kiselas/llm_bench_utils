@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 results/
 LOCAL.md
+kiselbench/arenas/rocket_landing/calibration/sweep.json
+kiselbench/private/
