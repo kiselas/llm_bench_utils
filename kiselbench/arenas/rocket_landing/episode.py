@@ -1,7 +1,7 @@
 """Один эпизод посадки с записью телеметрии.
 
-Пока без песочницы: контроллер работает в том же процессе. Песочница с ограничением времени на шаг —
-отдельный слой харнеса (`runner/sandbox.py`), сюда она подключится вместо прямого вызова `act`.
+Простой прогон без возмущений и без песочницы — для отладки и роликов. Испытания уровней с
+возмущениями и песочницей — `environment.py`, `sandbox.py` и `benchmark.py`.
 
     python -m kiselbench.arenas.rocket_landing.episode --controller kiselbench/baseline/controller.py \
         --seed 0 --out kiselbench/results/demo/easy.json

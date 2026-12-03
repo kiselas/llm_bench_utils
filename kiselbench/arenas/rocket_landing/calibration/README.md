@@ -13,3 +13,6 @@
 Контроллеры для сравнения передаются как `имя=путь`: `levels.py 20 strong=kiselbench/private/strong/controller.py --levels 3,6 --seed0 100`.
 
 Запуск в WSL из любой папки: `~/kiselbench-venv/bin/python kiselbench/arenas/rocket_landing/calibration/levels.py 20`.
+
+> С 2026-12-03 уровни живут в харнесе (`../scenarios.py`, `../environment.py`). Здесь — исходная
+> калибровка: свои зёрна и прежний адаптер, цифры раздела 3 «Якоря шкалы» по 40 зёрнам получены им.
